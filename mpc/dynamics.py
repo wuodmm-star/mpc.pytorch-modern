@@ -1,8 +1,6 @@
 import torch
-from torch.autograd import Function, Variable
 import torch.nn.functional as F
 from torch import nn
-from torch.nn.parameter import Parameter
 
 from . import util
 
@@ -71,7 +69,7 @@ class NNDynamics(nn.Module):
         self.zs = self.zs[:-1]
 
         if self.passthrough:
-            z += x
+            z = z + x
 
         if x_dim == 1:
             z = z.squeeze(0)
@@ -79,19 +77,15 @@ class NNDynamics(nn.Module):
         return z
 
     def grad_input(self, x, u):
-        assert isinstance(x, Variable) == isinstance(u, Variable)
-        diff = isinstance(x, Variable)
-
+        """Analytic Jacobians (R = dx'/dx, S = dx'/du) at the points of the
+        last ``forward`` call. Differentiable with respect to the weights
+        whenever autograd is enabled."""
         x_dim, u_dim = x.ndimension(), u.ndimension()
         n_batch, n_state = x.size()
         _, n_ctrl = u.size()
 
-        if not diff:
-            Ws = [W.data for W in self.Ws]
-            zs = [z.data for z in self.zs]
-        else:
-            Ws = self.Ws
-            zs = self.zs
+        Ws = self.Ws
+        zs = self.zs
 
         assert len(zs) == len(Ws)-1
         grad = Ws[-1].repeat(n_batch,1,1)
@@ -99,15 +93,15 @@ class NNDynamics(nn.Module):
             n_out, n_in = Ws[i].size()
 
             if self.activation == 'relu':
-                I = util.get_data_maybe(zs[i] <= 0.).unsqueeze(2).repeat(1,1,n_in)
-                Wi_grad = Ws[i].repeat(n_batch,1,1)
-                Wi_grad[I] = 0.
+                I = (zs[i] <= 0.).unsqueeze(2)
+                Wi_grad = Ws[i].repeat(n_batch,1,1).masked_fill(I, 0.)
             elif self.activation == 'sigmoid':
                 d = zs[i]*(1.-zs[i])
                 d = d.unsqueeze(2).expand(n_batch, n_out, n_in)
                 Wi_grad = Ws[i].repeat(n_batch,1,1)*d
             else:
-                assert False
+                raise NotImplementedError(
+                    'grad_input is only implemented for relu and sigmoid.')
 
             grad = grad.bmm(Wi_grad)
 
@@ -115,12 +109,7 @@ class NNDynamics(nn.Module):
         S = grad[:,:,n_state:]
 
         if self.passthrough:
-            I = torch.eye(n_state).type_as(util.get_data_maybe(R)) \
-                .unsqueeze(0).repeat(n_batch, 1, 1)
-
-            if diff:
-                I = Variable(I)
-
+            I = torch.eye(n_state, dtype=R.dtype, device=R.device)
             R = R + I
 
         if x_dim == 1:
@@ -153,7 +142,9 @@ class CtrlPassthroughDynamics(nn.Module):
         return tilde_xtp1
 
     def grad_input(self, x, u):
-        assert False, "Unimplemented"
+        raise NotImplementedError(
+            "grad_input is not implemented with a slew rate penalty; "
+            "use GradMethods.AUTO_DIFF or FINITE_DIFF.")
 
 
 class AffineDynamics(nn.Module):
@@ -170,14 +161,9 @@ class AffineDynamics(nn.Module):
         self.c = c
 
     def forward(self, x, u):
-        if not isinstance(x, Variable) and isinstance(self.A, Variable):
-            A = self.A.data
-            B = self.B.data
-            c = self.c.data if self.c is not None else 0.
-        else:
-            A = self.A
-            B = self.B
-            c = self.c if self.c is not None else 0.
+        A = self.A
+        B = self.B
+        c = self.c if self.c is not None else 0.
 
         x_dim, u_dim = x.ndimension(), u.ndimension()
         if x_dim == 1:
@@ -197,6 +183,4 @@ class AffineDynamics(nn.Module):
         A, B = self.A, self.B
         A = A.unsqueeze(0).repeat(n_batch, 1, 1)
         B = B.unsqueeze(0).repeat(n_batch, 1, 1)
-        if not isinstance(x, Variable) and isinstance(A, Variable):
-            A, B = A.data, B.data
         return A, B

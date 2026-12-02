@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mpc"
+dynamic = ["version"]
+description = "A fast and differentiable MPC solver for PyTorch."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Brandon Amos", email = "brandon.amos.cs@gmail.com" }]
+dependencies = ["numpy>=1.21", "torch>=2.0"]
+
+[project.optional-dependencies]
+# Rendering of the pendulum/cartpole environments in mpc.env_dx.
+plot = ["matplotlib", "pillow"]
+test = ["pytest", "cvxpy", "numdifftools"]
+examples = ["gymnasium[classic-control]", "matplotlib", "pillow", "tqdm", "jupyter"]
+
+[project.urls]
+Homepage = "https://github.com/locuslab/mpc.pytorch"
+
+[tool.setuptools.dynamic]
+version = { attr = "mpc.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["mpc*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

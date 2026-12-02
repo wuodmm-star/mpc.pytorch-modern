@@ -1,19 +1,23 @@
-import torch
-from torch.autograd import Function, Variable
-import torch.nn.functional as F
-from torch import nn
-from torch.nn.parameter import Parameter
-
-import numpy as np
-
-from mpc import util
-
+import math
 import os
 
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-plt.style.use('bmh')
+import torch
+from torch import nn
+
+from mpc import util
+from mpc.env_dx._video import frames_to_video
+
+
+def _new_axes(ax):
+    # Imported lazily so that using the dynamics needs neither matplotlib
+    # nor a particular backend.
+    import matplotlib.pyplot as plt
+    if ax is None:
+        with plt.style.context('bmh'):
+            fig, ax = plt.subplots(figsize=(6, 6))
+    else:
+        fig = ax.get_figure()
+    return fig, ax
 
 class PendulumDx(nn.Module):
     def __init__(self, params=None, simple=True):
@@ -28,17 +32,17 @@ class PendulumDx(nn.Module):
         if params is None:
             if simple:
                 # gravity (g), mass (m), length (l)
-                self.params = Variable(torch.Tensor((10., 1., 1.)))
+                self.params = torch.tensor((10., 1., 1.))
             else:
                 # gravity (g), mass (m), length (l), damping (d), gravity bias (b)
-                self.params = Variable(torch.Tensor((10., 1., 1., 0., 0.)))
+                self.params = torch.tensor((10., 1., 1., 0., 0.))
         else:
             self.params = params
 
-        assert len(self.params) == 3 if simple else 5
+        assert len(self.params) == (3 if simple else 5)
 
-        self.goal_state = torch.Tensor([1., 0., 0.])
-        self.goal_weights = torch.Tensor([1., 1., 0.1])
+        self.goal_state = torch.tensor([1., 0., 0.])
+        self.goal_weights = torch.tensor([1., 1., 0.1])
         self.ctrl_penalty = 0.001
         self.lower, self.upper = -2., 2.
 
@@ -59,15 +63,15 @@ class PendulumDx(nn.Module):
         assert u.shape[1] == 1
         assert u.ndimension() == 2
 
-        if x.is_cuda and not self.params.is_cuda:
-            self.params = self.params.cuda()
+        # Follow the device of the states (keeps ``self.params`` a leaf).
+        params = self.params.to(x.device)
 
         if not hasattr(self, 'simple') or self.simple:
-            g, m, l = torch.unbind(self.params)
+            g, m, l = torch.unbind(params)
         else:
-            g, m, l, d, b = torch.unbind(self.params)
+            g, m, l, d, b = torch.unbind(params)
 
-        u = torch.clamp(u, -self.max_torque, self.max_torque)[:,0]
+        u = util.saturate(u, -self.max_torque, self.max_torque)[:,0]
         cos_th, sin_th, dth = torch.unbind(x, dim=1)
         th = torch.atan2(sin_th, cos_th)
         if not hasattr(self, 'simple') or self.simple:
@@ -84,19 +88,15 @@ class PendulumDx(nn.Module):
         return state
 
     def get_frame(self, x, ax=None):
-        x = util.get_data_maybe(x.view(-1))
+        x = util.get_data_maybe(x.view(-1)).cpu()
         assert len(x) == 3
         l = self.params[2].item()
 
-        cos_th, sin_th, dth = torch.unbind(x)
-        th = np.arctan2(sin_th, cos_th)
+        cos_th, sin_th, dth = x.tolist()
         x = sin_th*l
         y = cos_th*l
 
-        if ax is None:
-            fig, ax = plt.subplots(figsize=(6,6))
-        else:
-            fig = ax.get_figure()
+        fig, ax = _new_axes(ax)
 
         ax.plot((0,x), (0, y), color='k')
         ax.set_xlim((-l*1.2, l*1.2))
@@ -111,31 +111,24 @@ class PendulumDx(nn.Module):
         assert not hasattr(self, 'mpc_lin')
         px = -torch.sqrt(self.goal_weights)*self.goal_state #+ self.mpc_lin
         p = torch.cat((px, torch.zeros(self.n_ctrl)))
-        return Variable(q), Variable(p)
+        return q, p
 
 
 if __name__ == '__main__':
+    import tempfile
+    import matplotlib.pyplot as plt
+
     dx = PendulumDx()
     n_batch, T = 8, 50
     u = torch.zeros(T, n_batch, dx.n_ctrl)
     xinit = torch.zeros(n_batch, dx.n_state)
-    xinit[:,0] = np.cos(0)
-    xinit[:,1] = np.sin(0)
+    xinit[:,0] = math.cos(0)
+    xinit[:,1] = math.sin(0)
     x = xinit
-    for t in range(T):
-        x = dx(x, u[t])
-        fig, ax = dx.get_frame(x[0])
-        fig.savefig('{:03d}.png'.format(t))
-        plt.close(fig)
-
-    vid_file = 'pendulum_vid.mp4'
-    if os.path.exists(vid_file):
-        os.remove(vid_file)
-    cmd = ('(/usr/bin/ffmpeg -loglevel quiet '
-            '-r 32 -f image2 -i %03d.png -vcodec '
-            'libx264 -crf 25 -pix_fmt yuv420p {}/) &').format(
-        vid_file
-    )
-    os.system(cmd)
-    for t in range(T):
-        os.remove('{:03d}.png'.format(t))
+    with tempfile.TemporaryDirectory() as t_dir:
+        for t in range(T):
+            x = dx(x, u[t])
+            fig, ax = dx.get_frame(x[0])
+            fig.savefig(os.path.join(t_dir, '{:03d}.png'.format(t)))
+            plt.close(fig)
+        print('Saved', frames_to_video(t_dir, 'pendulum_vid.mp4'))

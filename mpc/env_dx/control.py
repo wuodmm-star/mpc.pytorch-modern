@@ -1,30 +1,24 @@
 #!/usr/bin/env python3
 
 import argparse
+import math
+import os
+import tempfile
 
 import torch
-from torch.autograd import Function, Variable
-import torch.nn.functional as F
-from torch import nn
-from torch.nn.parameter import Parameter
 
-import numpy as np
-
-import os
-
-from mpc import mpc, util
+from mpc import mpc
 from mpc.mpc import GradMethods
-import mpc.util as eutil
 from mpc.env_dx import pendulum, cartpole
+from mpc.env_dx._video import frames_to_video
 
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-plt.style.use('bmh')
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--env', type=str, default='pendulum')
+    parser.add_argument('--device', type=str, default='cpu',
+                        help='cpu or cuda')
+    parser.add_argument('--ep_length', type=int, default=100)
     args = parser.parse_args()
 
     n_batch = 1
@@ -33,45 +27,39 @@ def main():
         dx = pendulum.PendulumDx()
         xinit = torch.zeros(n_batch, dx.n_state)
         th = 1.0
-        xinit[:,0] = np.cos(th)
-        xinit[:,1] = np.sin(th)
+        xinit[:,0] = math.cos(th)
+        xinit[:,1] = math.sin(th)
         xinit[:,2] = -0.5
     elif args.env == 'cartpole':
         T = 20
         dx = cartpole.CartpoleDx()
         xinit = torch.zeros(n_batch, dx.n_state)
         th = 0.5
-        xinit[:,2] = np.cos(th)
-        xinit[:,3] = np.sin(th)
+        xinit[:,2] = math.cos(th)
+        xinit[:,3] = math.sin(th)
     else:
         assert False
 
+    import matplotlib.pyplot as plt
+
     q, p = dx.get_true_obj()
+    xinit, q, p = xinit.to(args.device), q.to(args.device), p.to(args.device)
 
     u = None
-    ep_length = 100
-    for t in range(ep_length):
-        x, u = solve_lqr(
-            dx, xinit, q, p, T, dx.linesearch_decay, dx.max_linesearch_iter, u)
+    with tempfile.TemporaryDirectory() as t_dir:
+        for t in range(args.ep_length):
+            x, u = solve_lqr(
+                dx, xinit, q, p, T, dx.linesearch_decay,
+                dx.max_linesearch_iter, u)
 
-        fig, ax = dx.get_frame(x[0])
-        fig.savefig('{:03d}.png'.format(t))
-        plt.close(fig)
+            fig, ax = dx.get_frame(x[0])
+            fig.savefig(os.path.join(t_dir, '{:03d}.png'.format(t)))
+            plt.close(fig)
 
-        u = torch.cat((u[1:-1], u[-2:]), 0).contiguous()
-        xinit = x[1]
+            u = torch.cat((u[1:-1], u[-2:]), 0).contiguous()
+            xinit = x[1]
 
-    vid_file = 'ctrl_{}.mp4'.format(args.env)
-    if os.path.exists(vid_file):
-        os.remove(vid_file)
-    cmd = ('/usr/bin/ffmpeg -loglevel quiet '
-            '-r 32 -f image2 -i %03d.png -vcodec '
-            'libx264 -crf 25 -pix_fmt yuv420p {}').format(
-        vid_file
-    )
-    os.system(cmd)
-    for t in range(ep_length):
-        os.remove('{:03d}.png'.format(t))
+        print('Saved', frames_to_video(t_dir, 'ctrl_{}.mp4'.format(args.env)))
 
 
 def solve_lqr(dx, xinit, q, p, T,

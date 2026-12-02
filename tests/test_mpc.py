@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
 
 import torch
-from torch.autograd import Function, Variable, grad
-from torch.nn.parameter import Parameter
+from torch.autograd import grad
 
 import numpy as np
 import numpy.random as npr
 import numpy.testing as npt
-from numpy.testing import dec
 
-import cvxpy as cp
-
-import numdifftools as nd
+import pytest
 
 import gc
-import os
 
 from mpc import mpc, util, pnqp
 from mpc.dynamics import NNDynamics, AffineDynamics
-from mpc.lqr_step import LQRStep
+from mpc.lqr_step import LQRStepFn
 from mpc.mpc import GradMethods, QuadCost, LinDx
+
+# The reference solutions come from cvxpy and the reference derivatives
+# from numdifftools.
+cp = pytest.importorskip('cvxpy')
+nd = pytest.importorskip('numdifftools')
+
+
+def as_double(x, requires_grad=False, device=None):
+    if x is None:
+        return None
+    return torch.tensor(np.asarray(x), dtype=torch.float64, device=device,
+                        requires_grad=requires_grad)
 
 def lqr_qp_cp(C, c, lower, upper):
     n = c.shape[0]
@@ -54,7 +61,7 @@ def lqr_cp(C, c, F, f, x_init, T, n_state, n_ctrl, u_lower, u_upper):
             cons += [u_lower[t] <= ut, ut <= u_upper[t]]
         if t+1 < T:
             xtp1 = tau[:n_state, t+1]
-            cons.append(xtp1 == F[t]*tau[:,t]+f[t])
+            cons.append(xtp1 == F[t] @ tau[:,t] + f[t])
     prob = cp.Problem(cp.Minimize(sum(objs)), cons)
     # prob.solve(solver=cp.SCS, verbose=True)
     prob.solve()
@@ -76,10 +83,7 @@ def test_lqr_qp():
     opt_cp0 = lqr_qp_cp(C[0], c[0], lower[0], upper[0])
     opt_cp1 = lqr_qp_cp(C[1], c[1], lower[1], upper[1])
 
-    C, c, lower, upper = [
-        torch.Tensor(x).double() if x is not None else None
-        for x in [C, c, lower, upper]
-    ]
+    C, c, lower, upper = [as_double(x) for x in [C, c, lower, upper]]
 
     t = pnqp.pnqp(C, c, lower, upper)
     opt_pnqp = t[0]
@@ -119,7 +123,7 @@ def test_lqr_linear_unbounded():
     u_cp = tau_cp[:,n_state:]
 
     C, c, R, S, F, f, x_init, u_lower, u_upper = [
-        Variable(torch.Tensor(x).double()) if x is not None else None
+        as_double(x)
         for x in [C, c, R, S, F, f, x_init, u_lower, u_upper]
     ]
 
@@ -178,7 +182,7 @@ def test_lqr_linear_bounded():
     u_cp = tau_cp[:,n_state:]
 
     C, c, R, S, F, f, x_init, u_lower, u_upper = [
-        Variable(torch.Tensor(x).double()) if x is not None else None
+        as_double(x)
         for x in [C, c, R, S, F, f, x_init, u_lower, u_upper]
     ]
     dynamics = AffineDynamics(R[0,0], S[0,0], f[0,0])
@@ -222,7 +226,7 @@ def test_lqr_linear_bounded_delta():
     u_cp = tau_cp[:,n_state:]
 
     C, c, R, S, F, f, x_init, u_lower, u_upper = [
-        Variable(torch.Tensor(x).double()) if x is not None else None
+        as_double(x)
         for x in [C, c, R, S, F, f, x_init, u_lower, u_upper]
     ]
     dynamics = AffineDynamics(R[0,0], S[0,0], f[0,0])
@@ -240,7 +244,7 @@ def test_lqr_linear_bounded_delta():
     assert torch.abs(u_lqr).max() <= delta_u
 
 
-@dec.skipif(not torch.cuda.is_available())
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')
 def test_lqr_cuda_singleton():
     npr.seed(1)
 
@@ -272,7 +276,7 @@ def test_lqr_cuda_singleton():
     u_cp = tau_cp[:,n_state:]
 
     C, c, R, S, F, f, x_init, u_lower, u_upper = [
-        Variable(torch.Tensor(x).double().cuda()) if x is not None else None
+        as_double(x, device='cuda')
         for x in [C, c, R, S, F, f, x_init, u_lower, u_upper]
     ]
 
@@ -321,7 +325,7 @@ def test_lqr_backward_cost_linear_dynamics_unconstrained():
 
     def forward_numpy(C, c, x_init, u_lower, u_upper, F, f):
         _C, _c, _x_init, _u_lower, _u_upper, F, f = [
-            Variable(torch.Tensor(x).double()) if x is not None else None
+            as_double(x)
             for x in [C, c, x_init, u_lower, u_upper, F, f]
         ]
 
@@ -358,8 +362,7 @@ def test_lqr_backward_cost_linear_dynamics_unconstrained():
     du_df_fd = nd.Jacobian(f_f)(f.reshape(-1))
 
     _C, _c, _x_init, _u_lower, _u_upper, F, f = [
-        Variable(torch.Tensor(x).double(), requires_grad=True)
-        if x is not None else None
+        as_double(x, requires_grad=True)
         for x in [C, c, x_init, u_lower, u_upper, F, f]
     ]
 
@@ -416,7 +419,7 @@ def test_lqr_backward_cost_linear_dynamics_constrained():
 
     def forward_numpy(C, c, x_init, u_lower, u_upper, F, f):
         _C, _c, _x_init, _u_lower, _u_upper, F, f = [
-            Variable(torch.Tensor(x).double()) if x is not None else None
+            as_double(x)
             for x in [C, c, x_init, u_lower, u_upper, F, f]
         ]
 
@@ -459,8 +462,7 @@ def test_lqr_backward_cost_linear_dynamics_constrained():
     du_dxinit_fd = nd.Jacobian(f_x_init)(x_init[0])
 
     _C, _c, _x_init, _u_lower, _u_upper, F, f = [
-        Variable(torch.Tensor(x).double(), requires_grad=True)
-        if x is not None else None
+        as_double(x, requires_grad=True)
         for x in [C, c, x_init, u_lower, u_upper, F, f]
     ]
 
@@ -518,13 +520,11 @@ def test_lqr_backward_cost_affine_dynamics_module_constrained():
     u_upper = beta*np.ones((T, n_batch, n_ctrl)).astype(np.float64)
 
     _C, _c, _x_init, _u_lower, _u_upper = [
-        Variable(torch.Tensor(x).double(), requires_grad=True)
-        if x is not None else None
+        as_double(x, requires_grad=True)
         for x in [C, c, x_init, u_lower, u_upper]
     ]
-    F = Variable(
-        torch.randn(1, 1, n_state, n_sc).repeat(T-1, 1, 1, 1).double(),
-        requires_grad=True)
+    F = torch.randn(1, 1, n_state, n_sc).repeat(T-1, 1, 1, 1).double() \
+        .requires_grad_()
     dynamics = AffineDynamics(F[0,0,:,:n_state], F[0,0,:,n_state:])
 
     u_init = None
@@ -579,7 +579,7 @@ def test_lqr_backward_cost_nn_dynamics_module_constrained():
 
     def forward_numpy(C, c, x_init, u_lower, u_upper, fc0b):
         _C, _c, _x_init, _u_lower, _u_upper, fc0b = [
-            Variable(torch.Tensor(x).double()) if x is not None else None
+            as_double(x)
             for x in [C, c, x_init, u_lower, u_upper, fc0b]
         ]
 
@@ -612,11 +612,10 @@ def test_lqr_backward_cost_nn_dynamics_module_constrained():
     du_dc_fd = nd.Jacobian(f_c)(c.reshape(-1))
     du_dfc0b_fd = nd.Jacobian(f_fc0b)(fc0b.reshape(-1))
 
-    dynamics.fcs[0].bias.data = torch.DoubleTensor(fc0b).clone()
+    dynamics.fcs[0].bias.data = torch.tensor(fc0b, dtype=torch.float64)
 
     _C, _c, _x_init, _u_lower, _u_upper, fc0b = [
-        Variable(torch.Tensor(x).double(), requires_grad=True)
-        if x is not None else None
+        as_double(x, requires_grad=True)
         for x in [C, c, x_init, u_lower, u_upper, fc0b]
     ]
 
@@ -671,8 +670,7 @@ def test_lqr_backward_cost_nn_dynamics_module_constrained_slew():
 
     def forward_numpy(C, c, x_init, u_lower, u_upper, fc0b):
         _C, _c, _x_init, _u_lower, _u_upper, fc0b = [
-            Variable(torch.Tensor(x).double(), requires_grad=True)
-            if x is not None else None
+            as_double(x, requires_grad=True)
             for x in [C, c, x_init, u_lower, u_upper, fc0b]
         ]
 
@@ -706,11 +704,10 @@ def test_lqr_backward_cost_nn_dynamics_module_constrained_slew():
     du_dc_fd = nd.Jacobian(f_c)(c.reshape(-1))
     du_dfc0b_fd = nd.Jacobian(f_fc0b)(fc0b.reshape(-1))
 
-    dynamics.fcs[0].bias.data = torch.DoubleTensor(fc0b).clone()
+    dynamics.fcs[0].bias.data = torch.tensor(fc0b, dtype=torch.float64)
 
     _C, _c, _x_init, _u_lower, _u_upper, fc0b = [
-        Variable(torch.Tensor(x).double(), requires_grad=True)
-        if x is not None else None
+        as_double(x, requires_grad=True)
         for x in [C, c, x_init, u_lower, u_upper, fc0b]
     ]
 
@@ -762,13 +759,11 @@ def test_lqr_linearization():
     u_upper = beta*np.ones((T, n_batch, n_ctrl)).astype(np.float64)
 
     _C, _c, _x_init, _u_lower, _u_upper = [
-        Variable(torch.Tensor(x).double(), requires_grad=True)
-        if x is not None else None
+        as_double(x, requires_grad=True)
         for x in [C, c, x_init, u_lower, u_upper]
     ]
-    F = Variable(
-        torch.randn(1, 1, n_state, n_sc).repeat(T-1, 1, 1, 1).double(),
-        requires_grad=True)
+    F = torch.randn(1, 1, n_state, n_sc).repeat(T-1, 1, 1, 1).double() \
+        .requires_grad_()
     dynamics = NNDynamics(
         n_state, n_ctrl, hidden_sizes, activation='sigmoid').double()
 
@@ -814,7 +809,6 @@ def test_lqr_slew_rate():
     R = torch.eye(n_state) + alpha*torch.randn(n_state, n_state)
     S = torch.randn(n_state, n_ctrl)
     f = torch.randn(n_state)
-    C, c, x_init, R, S, f = map(Variable, (C, c, x_init, R, S, f))
 
     dynamics = AffineDynamics(R, S, f)
 
@@ -854,16 +848,24 @@ def test_lqr_slew_rate():
         slew_rate_penalty=1.,
     )(x_init, QuadCost(C, c), dynamics)
 
-    assert np.alltrue((objs < objs_slew).numpy())
+    assert np.all((objs < objs_slew).numpy())
 
     d = torch.norm(u[:-1] - u[1:]).item()
     d_slew = torch.norm(u_slew[:-1] - u_slew[1:]).item()
     assert d_slew < d
 
 
-def test_memory():
-    import psutil
+def _count_live(cls):
+    return sum(1 for o in gc.get_objects() if type(o) is cls)
 
+
+def test_memory():
+    """Repeated solves must not accumulate tensors or autograd classes.
+
+    Earlier releases created a new autograd ``Function`` class for every
+    LQR step and kept the solution alive through it, which leaked a few
+    hundred KB per differentiable solve.
+    """
     torch.manual_seed(0)
 
     n_batch, n_state, n_ctrl, T = 2, 3, 4, 5
@@ -872,6 +874,7 @@ def test_memory():
     # Randomly initialize a PSD quadratic cost and linear dynamics.
     C = torch.randn(T*n_batch, n_sc, n_sc)
     C = torch.bmm(C, C.transpose(1, 2)).view(T, n_batch, n_sc, n_sc)
+    C = C.requires_grad_()
     c = torch.randn(T, n_batch, n_sc)
 
     alpha = 0.2
@@ -886,73 +889,35 @@ def test_memory():
     u_lower = -torch.rand(T, n_batch, n_ctrl)
     u_upper = torch.rand(T, n_batch, n_ctrl)
 
-    process = psutil.Process(os.getpid())
+    def solve(backward):
+        x, u, _ = mpc.MPC(
+            n_state=n_state,
+            n_ctrl=n_ctrl,
+            T=T,
+            u_lower=u_lower,
+            u_upper=u_upper,
+            lqr_iter=20,
+            verbose=-1,
+            exit_unconverged=False,
+        )(x_init, QuadCost(C, c), LinDx(F))
+        if backward:
+            u.sum().backward()
+            C.grad = None
 
-    # gc.collect()
-    # start_mem = process.memory_info().rss
-
-    # _lqr = LQRStep(
-    #     n_state=n_state,
-    #     n_ctrl=n_ctrl,
-    #     T=T,
-    #     u_lower=u_lower,
-    #     u_upper=u_upper,
-    #     u_zero_I=u_zero_I,
-    #     true_cost=cost,
-    #     true_dynamics=dynamics,
-    #     delta_u=delta_u,
-    #     delta_space=True,
-    #     # current_x=x,
-    #     # current_u=u,
-    # )
-    # e = Variable(torch.Tensor())
-    # x, u = _lqr(x_init, C, c, F, f if f is not None else e)
-
-    # gc.collect()
-    # mem_used = process.memory_info().rss - start_mem
-    # print(mem_used)
-    # assert mem_used == 0
-
-    gc.collect()
-    start_mem = process.memory_info().rss
-
-    _mpc = mpc.MPC(
-        n_state=n_state,
-        n_ctrl=n_ctrl,
-        T=T,
-        u_lower=u_lower,
-        u_upper=u_upper,
-        lqr_iter=20,
-        verbose=1,
-        backprop=False,
-        exit_unconverged=False,
-    )
-    _mpc(x_init, QuadCost(C, c), LinDx(F))
-    del _mpc
-
-    gc.collect()
-    mem_used = process.memory_info().rss - start_mem
-    print(mem_used)
-    assert mem_used == 0
+    for backward in (False, True):
+        for _ in range(3):
+            solve(backward)
+        gc.collect()
+        n_tensors = _count_live(torch.Tensor)
+        n_classes = len(torch.autograd.Function.__subclasses__())
+        for _ in range(20):
+            solve(backward)
+        gc.collect()
+        assert _count_live(torch.Tensor) == n_tensors
+        assert len(torch.autograd.Function.__subclasses__()) == n_classes
+        assert LQRStepFn in torch.autograd.Function.__subclasses__()
 
 
 if __name__=='__main__':
     import sys
-    from IPython.core import ultratb
-    sys.excepthook = ultratb.FormattedTB(mode='Verbose',
-         color_scheme='Linux', call_pdb=1)
-
-    test_lqr_qp()
-    test_lqr_linear_unbounded()
-    test_lqr_linear_bounded()
-    test_lqr_linear_bounded_delta()
-    test_lqr_backward_cost_linear_dynamics_unconstrained()
-    test_lqr_backward_cost_linear_dynamics_constrained()
-    test_lqr_backward_cost_affine_dynamics_module_constrained()
-    test_lqr_backward_cost_nn_dynamics_module_constrained()
-    test_lqr_backward_cost_nn_dynamics_module_constrained_slew()
-    test_lqr_linearization()
-    test_lqr_slew_rate()
-
-    # test_lqr_cuda_singleton()
-    # test_memory()
+    sys.exit(pytest.main([__file__, '-v']))

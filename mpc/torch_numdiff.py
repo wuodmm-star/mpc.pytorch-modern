@@ -1,27 +1,23 @@
 #!/usr/bin/env python3
 
-import numpy as np
-
 import torch
-from torch.autograd import Function, Variable
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn import Module
 
 import itertools
 
-import sys
-
 def grad(net, inputs, eps=1e-4):
     assert(inputs.ndimension() == 2)
     nBatch, nDim = inputs.size()
     xp, xn = [], []
-    e = 0.5*eps*torch.eye(nDim).type_as(inputs.data)
+    inputs = inputs.detach()
+    e = 0.5*eps*torch.eye(nDim, dtype=inputs.dtype, device=inputs.device)
     for b in range(nBatch):
         for i in range(nDim):
-            xp.append((inputs.data[b].clone()+e[i]).unsqueeze(0))
-            xn.append((inputs.data[b].clone()-e[i]).unsqueeze(0))
-    xs = Variable(torch.cat(xp+xn))
+            xp.append((inputs[b]+e[i]).unsqueeze(0))
+            xn.append((inputs[b]-e[i]).unsqueeze(0))
+    xs = torch.cat(xp+xn)
     fs = net(xs)
     fDim = fs.size(1) if fs.ndimension() > 1 else 1
     fs_p, fs_n = torch.split(fs, nBatch*nDim)
@@ -32,13 +28,14 @@ def hess(net, inputs, eps=1e-4):
     assert(inputs.ndimension() == 2)
     nBatch, nDim = inputs.size()
     xpp, xpn, xnp, xnn = [], [], [], []
-    e = eps*torch.eye(nDim).type_as(inputs.data)
+    inputs = inputs.detach()
+    e = eps*torch.eye(nDim, dtype=inputs.dtype, device=inputs.device)
     for b,i,j in itertools.product(range(nBatch), range(nDim), range(nDim)):
-        xpp.append((inputs.data[b].clone()+e[i]+e[j]).unsqueeze(0))
-        xpn.append((inputs.data[b].clone()+e[i]-e[j]).unsqueeze(0))
-        xnp.append((inputs.data[b].clone()-e[i]+e[j]).unsqueeze(0))
-        xnn.append((inputs.data[b].clone()-e[i]-e[j]).unsqueeze(0))
-    xs = Variable(torch.cat(xpp+xpn+xnp+xnn))
+        xpp.append((inputs[b]+e[i]+e[j]).unsqueeze(0))
+        xpn.append((inputs[b]+e[i]-e[j]).unsqueeze(0))
+        xnp.append((inputs[b]-e[i]+e[j]).unsqueeze(0))
+        xnn.append((inputs[b]-e[i]-e[j]).unsqueeze(0))
+    xs = torch.cat(xpp+xpn+xnp+xnn)
     fs = net(xs)
     fDim = fs.size(1) if fs.ndimension() > 1 else 1
     fpp, fpn, fnp, fnn = torch.split(fs, nBatch*nDim*nDim)
@@ -66,8 +63,7 @@ def test():
 
     net = Net().double()
     nBatch = 4
-    x = Variable(torch.randn(nBatch,2).double())
-    x.requires_grad = True
+    x = torch.randn(nBatch,2).double().requires_grad_()
     y = net(x)
     y.backward(torch.ones(nBatch).double())
     print(x.grad)

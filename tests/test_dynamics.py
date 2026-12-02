@@ -1,18 +1,9 @@
 #!/usr/bin/env python3
 
 import torch
-from torch.autograd import Function, Variable, grad
-import torch.nn.functional as F
-from torch import nn
-from torch.nn.parameter import Parameter
+from torch.autograd import grad
 
-import numpy as np
-import numpy.random as npr
 import numpy.testing as npt
-
-import cvxpy as cp
-
-from block import block
 
 from mpc.dynamics import NNDynamics
 
@@ -29,8 +20,8 @@ def test_grad_input():
     hidden_sizes = [42]*5
 
     for act in ['relu', 'sigmoid']:
-        x = Variable(torch.rand(n_batch, n_state), requires_grad=True)
-        u = Variable(torch.rand(n_batch, n_ctrl), requires_grad=True)
+        x = torch.rand(n_batch, n_state, requires_grad=True)
+        u = torch.rand(n_batch, n_ctrl, requires_grad=True)
         net = NNDynamics(
             n_state, n_ctrl, hidden_sizes=hidden_sizes, activation=act)
         x_ = net(x, u)

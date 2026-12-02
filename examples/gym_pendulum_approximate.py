@@ -1,22 +1,32 @@
+"""Swing up the Gymnasium pendulum with MPC on dynamics that are learned
+online by a small neural network.
+
+    python examples/gym_pendulum_approximate.py --steps 200 --render
+"""
+import argparse
 import logging
 import math
 import time
 
-import gym
+import gymnasium as gym
 import numpy as np
 import torch
-import torch.autograd
-from gym import wrappers, logger as gym_log
+
 from mpc import mpc
 
-gym_log.set_level(gym_log.INFO)
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.DEBUG,
                     format='[%(levelname)s %(asctime)s %(pathname)s:%(lineno)d] %(message)s',
                     datefmt='%m-%d %H:%M:%S')
 
 if __name__ == "__main__":
-    ENV_NAME = "Pendulum-v0"
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--steps', type=int, default=500)
+    parser.add_argument('--render', action='store_true',
+                        help='show the pendulum (needs pygame)')
+    args = parser.parse_args()
+
+    ENV_NAME = "Pendulum-v1"
     TIMESTEPS = 10  # T
     N_BATCH = 1
     LQR_ITER = 50
@@ -44,7 +54,7 @@ if __name__ == "__main__":
     class PendulumDynamics(torch.nn.Module):
         def forward(self, state, perturbed_action):
             u = torch.clamp(perturbed_action, ACTION_LOW, ACTION_HIGH)
-            if state.dim() is 1 or u.dim() is 1:
+            if state.dim() == 1 or u.dim() == 1:
                 state = state.view(1, -1)
                 u = u.view(1, -1)
             if u.shape[1] > 1:
@@ -52,8 +62,8 @@ if __name__ == "__main__":
             xu = torch.cat((state, u), dim=1)
             state_residual = network(xu)
             next_state = state + state_residual
-            next_state[:, 0] = angle_normalize(next_state[:, 0])
-            return next_state
+            return torch.cat((
+                angle_normalize(next_state[:, :1]), next_state[:, 1:]), dim=1)
 
 
     def angle_normalize(x):
@@ -72,9 +82,9 @@ if __name__ == "__main__":
         u = action
         u = torch.clamp(u, -2, 2)
 
-        newthdot = thdot + (-3 * g / (2 * l) * torch.sin(th + np.pi) + 3. / (m * l ** 2) * u) * dt
-        newth = th + newthdot * dt
+        newthdot = thdot + (3 * g / (2 * l) * torch.sin(th) + 3. / (m * l ** 2) * u) * dt
         newthdot = torch.clamp(newthdot, -8, 8)
+        newth = th + newthdot * dt
 
         state = torch.cat((angle_normalize(newth), newthdot), dim=1)
         return state
@@ -148,16 +158,17 @@ if __name__ == "__main__":
 
 
     u_init = None
-    render = True
     retrain_after_iter = 50
     retrain_dynamics = train
-    run_iter = 500
+    run_iter = args.steps
 
     downward_start = True
-    env = gym.make(ENV_NAME).env  # bypass the default TimeLimit wrapper
-    env.reset()
+    # .unwrapped bypasses the default TimeLimit wrapper and exposes .state
+    env = gym.make(
+        ENV_NAME, render_mode='human' if args.render else None).unwrapped
+    env.reset(seed=0)
     if downward_start:
-        env.state = [np.pi, 1]
+        env.state = np.array([np.pi, 1.])
 
     # bootstrap network with random actions
     if BOOT_STRAP_ITER:
@@ -166,18 +177,16 @@ if __name__ == "__main__":
         for i in range(BOOT_STRAP_ITER):
             pre_action_state = env.state
             action = np.random.uniform(low=ACTION_LOW, high=ACTION_HIGH)
-            env.step([action])
-            # env.render()
+            env.step(np.array([action], dtype=np.float32))
             new_data[i, :nx] = pre_action_state
             new_data[i, nx:] = action
 
         train(new_data)
         logger.info("bootstrapping finished")
 
-    env = wrappers.Monitor(env, '/tmp/box_ddp_pendulum_approx/', force=True)
-    env.reset()
+    env.reset(seed=0)
     if downward_start:
-        env.env.state = [np.pi, 1]
+        env.state = np.array([np.pi, 1.])
 
     # swingup goal (observe theta and theta_dt)
     goal_weights = torch.tensor((1., 0.1), dtype=dtype)  # nx
@@ -197,8 +206,7 @@ if __name__ == "__main__":
     collected_dataset = torch.zeros((retrain_after_iter, nx + nu), dtype=dtype)
     total_reward = 0
     for i in range(run_iter):
-        state = env.state.copy()
-        state = torch.tensor(state, dtype=dtype).view(1, -1)
+        state = torch.tensor(env.state, dtype=dtype).view(1, -1)
         command_start = time.perf_counter()
         # recreate controller using updated u_init (kind of wasteful right?)
         ctrl = mpc.MPC(nx, nu, TIMESTEPS, u_lower=ACTION_LOW, u_upper=ACTION_HIGH, lqr_iter=LQR_ITER,
@@ -212,16 +220,15 @@ if __name__ == "__main__":
         u_init = torch.cat((nominal_actions[1:], torch.zeros(1, N_BATCH, nu, dtype=dtype)), dim=0)
 
         elapsed = time.perf_counter() - command_start
-        s, r, _, _ = env.step(action.detach().numpy())
+        s, r, _, _, _ = env.step(action.view(-1).numpy().astype(np.float32))
         total_reward += r
-        logger.debug("action taken: %.4f cost received: %.4f time taken: %.5fs", action, -r, elapsed)
-        if render:
-            env.render()
+        logger.debug("action taken: %.4f cost received: %.4f time taken: %.5fs", action.item(), -r, elapsed)
 
         di = i % retrain_after_iter
         if di == 0 and i > 0:
             retrain_dynamics(collected_dataset)
-        collected_dataset[di, :nx] = torch.tensor(state)
-        collected_dataset[di, nx:] = action
+        collected_dataset[di, :nx] = state.view(-1)
+        collected_dataset[di, nx:] = action.view(-1)
 
+    env.close()
     logger.info("Total reward %f", total_reward)
